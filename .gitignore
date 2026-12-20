@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+build/
+dist/
+work/
+*.spec
+*.exe
+*.zip
+*.mpack
+*.jsonl
+*.pem
+*.key
+采集原始记录/
+HELIOS存档备份/
