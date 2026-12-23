@@ -16,7 +16,7 @@ from save_tool_device import MuMu, DeviceError, find_manager
 from save_tool_export import export_archive, verify_zip
 
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 PAGES = (
     ('登录 / 大厅', ('user', 'user_cards', 'user_profile'), '进入标题后点击开始'),
     ('卡牌收藏', ('user_card_collections', 'user_memoria_collections'), '菜单 → 卡牌收藏'),
@@ -33,12 +33,23 @@ ROOT_EQUIVALENT = {'user': 'user', 'user_room_items': 'user_room_items',
 INSTRUCTIONS = (
     '① 在 MuMu Android 12 安装原版 8.3.1 ARM64 游戏并启用模拟器 root。'
     '提前正常登录自己的 Google 账号，确认可进入原有存档。\n'
-    '② 选择正确实例与保存目录，勾选授权并开始。工具会启动模拟器、重启游戏及临时配置采集通道。\n'
+    '② 扫描或浏览选择 MuMu 主程序/管理器，核对实例编号、名称、PID 和 ADB 端口。'
+    '选择保存目录并勾选授权。工具会启动实例、重启游戏及临时配置采集通道。\n'
     '③ 游戏显示标题后正常进入大厅，再按下方顺序浏览页面。变更设置界面选择取消，避免领取奖励、'
     '执行抽卡或数据联携。\n'
     '④ 点击「结束并导出」后工具会主动关闭游戏、回收网络配置并验证 ZIP。'
     '采集状态和缺失类别以实际覆盖统计为准。'
 )
+
+
+def describe_error(error, stage):
+    if isinstance(error, DeviceError):
+        return f'{stage}失败（DeviceError）：{error}'
+    if isinstance(error, (TypeError, KeyError, ValueError)):
+        return f'{stage}失败（{type(error).__name__}）：数据或命令输出格式异常。请核对 MuMu 版本，并复制运行诊断反馈。'
+    if isinstance(error, OSError):
+        return f'{stage}失败（{type(error).__name__}，系统错误 {error.errno}）：请检查文件路径、目录写入权限和可用磁盘空间。'
+    return f'{stage}失败（{type(error).__name__}）：请重试并反馈运行诊断；若涉及采集，请先确认网络回收状态。'
 
 
 class Journal:
@@ -66,6 +77,9 @@ class App:
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.events = queue.Queue()
         self.worker = None
+        self.scan_worker = None
+        self.scanned_manager = None
+        self.scanned_cli = None
         self.stop = None
         self.instances = []
         self.capture_dir = None
@@ -126,6 +140,7 @@ class App:
         self.combo = ttk.Combobox(config, textvariable=self.selected, state='readonly')
         self.combo.grid(row=1, column=1, columnspan=3, sticky='ew', pady=3)
         self.combo.bind('<<ComboboxSelected>>', lambda _event: self.consent.set(False))
+        self.manager.trace_add('write', self.manager_changed)
         ttk.Label(config, text='备份目录', style='Card.TLabel').grid(row=2, column=0, sticky='w', pady=3)
         self.output_entry = ttk.Entry(config, textvariable=self.output)
         self.output_entry.grid(row=2, column=1, columnspan=2, sticky='ew', padx=(0, 6))
@@ -187,6 +202,7 @@ class App:
         ttk.Label(left, text='其它类型与空集合以 ZIP 中的 manifest.json 为准。', style='Card.TLabel',
                   font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(5, 0))
         ttk.Label(right, text='运行诊断', style='Heading.TLabel').pack(anchor='w', pady=(0, 5))
+        ttk.Button(right, text='复制诊断', command=self.copy_log).pack(anchor='e', pady=(0, 4))
         logframe = ttk.Frame(right, style='Card.TFrame')
         logframe.pack(fill='both', expand=True)
         self.log = tk.Text(logframe, wrap='word', height=8, font=('Consolas', 9), bg='#f5f8fc',
@@ -199,7 +215,8 @@ class App:
         self.log.tag_configure('planned', foreground='#225a97')
 
     def browse_manager(self):
-        selected = filedialog.askopenfilename(title='选择 MuMuManager.exe', filetypes=[('MuMu 管理器', 'MuMuManager.exe'), ('程序', '*.exe')])
+        selected = filedialog.askopenfilename(title='选择 MuMu 管理器、mumu-cli 或模拟器主程序',
+                                              filetypes=[('可执行程序', '*.exe')])
         if selected:
             self.manager.set(selected)
             self.scan()
@@ -209,28 +226,63 @@ class App:
         if selected:
             self.output.set(selected)
 
+    def manager_changed(self, *_args):
+        self.scanned_manager = None
+        self.scanned_cli = None
+        self.instances = []
+        self.combo['values'] = ()
+        self.selected.set('')
+        self.consent.set(False)
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log.get('1.0', 'end-1c'))
+
     def scan(self):
-        if self.worker:
+        if self.worker or self.scan_worker:
             return
+        selected = self.manager.get()
+        self.manager_changed()
+        self.status.set('正在读取 MuMu 实例列表')
+        self.log_line('device', f'正在扫描所选安装位置：{selected or "未选择"}')
+        self.set_running(True)
+        self.stop_button.configure(state='disabled')
+        self.scan_worker = threading.Thread(target=self.scan_instances, args=(selected,), daemon=True)
+        self.scan_worker.start()
+
+    def scan_instances(self, selected):
         try:
-            old_index = self.combo.current()
-            old_selection = (self.instances[old_index]['index'], self.instances[old_index]['name']) if 0 <= old_index < len(self.instances) else None
-            self.instances = MuMu(self.manager.get()).instances()
-            labels = [f"{item['index']}  {item['name']}  · Android {item['android_version']}  · "
-                      + (f"运行中 {item.get('adb_port', '')}" if item.get('is_android_started') else '已关闭')
-                      for item in self.instances]
-            self.combo['values'] = labels
-            matched = next((i for i, item in enumerate(self.instances)
-                            if (item['index'], item['name']) == old_selection), None)
-            if matched is None:
-                self.selected.set('')
-                self.consent.set(False)
-            else:
-                self.combo.current(matched)
-            self.status.set('已发现实例，请核对名称和账号后开始')
+            mumu = MuMu(selected)
+            instances = mumu.instances()
+            self.events.put(('scan_done', (selected, mumu, instances, None)))
         except Exception as error:
-            self.status.set('扫描失败，请指定 MuMuManager.exe')
-            self.log_line('device_error', str(error) if isinstance(error, DeviceError) else type(error).__name__)
+            self.events.put(('scan_done', (selected, None, [], describe_error(error, '实例扫描'))))
+
+    def display_scan(self, data):
+        selected, mumu, instances, error = data
+        self.scan_worker = None
+        self.set_running(False)
+        if error:
+            self.status.set('扫描失败，请查看运行诊断')
+            self.log_line('device_error', error)
+            return
+        if selected != self.manager.get():
+            self.status.set('路径已修改，请重新扫描')
+            return
+        self.scanned_manager = selected
+        self.scanned_cli = mumu.manager
+        self.instances = instances
+        labels = []
+        self.log_line('device', f'管理器：{mumu.manager}；ADB：{mumu.adb}')
+        for item in instances:
+            state = ('运行中' if item['is_android_started'] else
+                     '启动中' if item['is_process_started'] else '已关闭')
+            label = (f"{item['index']}  {item['name']}  · Android {item['android_version']}  · {state}"
+                     f" · PID {item['pid'] or '—'} · ADB {item['adb_port'] or '—'}")
+            labels.append(label)
+            self.log_line('device', label)
+        self.combo['values'] = labels
+        self.status.set(f'已发现 {len(instances)} 个实例，请核对编号和账号后选择')
 
     def set_running(self, running):
         for control in (self.manager_entry, self.output_entry, self.browse_button, self.scan_button,
@@ -241,14 +293,17 @@ class App:
         self.stop_button.configure(state='normal' if running else 'disabled')
 
     def start(self):
-        if self.worker:
+        if self.worker or self.scan_worker:
+            return
+        if self.scanned_manager != self.manager.get():
+            messagebox.showinfo('重新扫描', 'MuMu 路径已改变，请重新扫描并选择实例。')
             return
         index = self.combo.current()
         if not self.consent.get() or not 0 <= index < len(self.instances):
             messagebox.showinfo('确认采集对象', '请选择本人使用的模拟器实例，并勾选账号采集确认。')
             return
         selection = self.instances[index].copy()
-        manager = self.manager.get()
+        manager = self.scanned_cli
         output = Path(self.output.get()).expanduser()
         if not self.output.get().strip():
             messagebox.showinfo('选择目录', '请选择存档保存位置。')
@@ -280,14 +335,18 @@ class App:
         try:
             session.mkdir(parents=True, exist_ok=False)
             journal = Journal(session / 'diagnostics.jsonl', self.events)
-            journal('selection', '开始指定实例的本人账号采集。', instance=selection['index'])
-            target = MuMu(manager).open_device(selection['index'], selection['name'], journal, self.stop.is_set)
+            journal('selection', f'开始采集实例 {selection["index"]}（{selection["name"]}），正在检查管理器及 ADB。',
+                    instance=selection['index'])
+            target = MuMu(manager).open_device(selection['index'], selection['name'], journal, self.stop.is_set,
+                                              expected=selection)
             journal('device', f'已连接选中的 MuMu 实例，ADB 端口 {target.port}。', port=target.port)
             result = run_capture(target, session / 'responses', duration, self.stop, journal)
         except Exception as error:
-            error_text = str(error) if isinstance(error, DeviceError) else type(error).__name__
+            error_text = describe_error(error, '连接或采集')
             if journal:
                 journal('capture_error', error_text)
+            else:
+                self.events.put(('log', {'kind': 'capture_error', 'message': error_text}))
         try:
             directory = session / 'responses'
             if directory.is_dir() and (directory / 'coverage.json').is_file():
@@ -302,9 +361,9 @@ class App:
                     journal('empty', '本轮有效回包为 0，诊断记录已保留；请核对游戏登录状态及网络。')
         except Exception as error:
             exported = None
-            error_text = str(error) if isinstance(error, (ValueError, FileExistsError)) else type(error).__name__
+            error_text = describe_error(error, 'ZIP 导出')
             if journal:
-                journal('export_error', '导出未完成，原始采集文件保持可用。', error=type(error).__name__)
+                journal('export_error', error_text + ' 原始采集文件仍保留。')
         self.events.put(('done', {'path': str(exported) if exported else None, 'result': result, 'error': error_text}))
 
     def finish(self):
@@ -322,7 +381,7 @@ class App:
             message += ' · ' + str(fields['reason'])
         if fields.get('exit_reasons'):
             message += ' · ' + json.dumps(fields['exit_reasons'], ensure_ascii=False)
-        tag = ('error' if kind in ('blocked', 'tls_error', 'tls_rejected', 'upstream_error', 'capture_error',
+        tag = ('error' if kind in ('device_error', 'device_wait', 'blocked', 'tls_error', 'tls_rejected', 'upstream_error', 'capture_error',
                                   'decode_error', 'cleanup_error', 'unexpected_exit', 'export_error')
                else 'planned' if kind in ('planned_stop', 'planned_restart', 'cleanup_start') else '')
         self.log.configure(state='normal')
@@ -365,6 +424,8 @@ class App:
                     self.status.set('正在主动结束游戏并回收网络')
                 elif event_kind in ('blocked', 'upstream_error', 'unexpected_exit', 'tls_error'):
                     self.status.set(message)
+            elif kind == 'scan_done':
+                self.display_scan(data)
             elif kind == 'done':
                 self.worker = None
                 self.stop = None

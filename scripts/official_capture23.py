@@ -149,7 +149,7 @@ def console_notify(kind, message, **fields):
     print(kind, message, json.dumps(fields, ensure_ascii=False), flush=True)
 
 
-def make_handler(writer, upstream=forward, notify=console_notify):
+def make_handler(writer, upstream=forward, notify=console_notify, read_routes=READ_ROUTES, selector=None):
     class CaptureHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.0'
         timeout = 60
@@ -171,8 +171,12 @@ def make_handler(writer, upstream=forward, notify=console_notify):
             if (target.scheme or target.netloc or target.fragment
                     or self.headers.get('Host', '').lower() not in (HOST, HOST + ':443')):
                 return self.send_error(403)
-            if path not in READ_ROUTES and path not in BACKGROUND_ROUTES:
-                notify('blocked', '工具拒绝了非采集范围的请求，游戏可能提示通信错误。',
+            if path not in read_routes and path not in BACKGROUND_ROUTES:
+                hint = ('如果是登录时自动播放剧情或自动弹出结算，请先结束采集，'
+                        '在原版游戏中正常完成登录流程后重新采集。'
+                        if path in ('/stories/read.mpac', '/patrols/result.mpac') else
+                        '请返回只读浏览页面，避免保存设置、领取、结算或抽卡。')
+                notify('blocked', '工具出于存档保护主动拒绝该请求（HTTP 403），游戏可能提示通信错误。' + hint,
                        route=path if path in archive.ROUTES else '<unknown>')
                 return self.send_error(403)
             lengths = self.headers.get_all('Content-Length', ['0'])
@@ -194,9 +198,13 @@ def make_handler(writer, upstream=forward, notify=console_notify):
                 return self.send_error(502)
             result = 'not captured'
             try:
-                if status == 200 and path in READ_ROUTES:
+                if status == 200 and path in read_routes:
                     body = decode_response(response, {key.lower(): value for key, value in headers})
-                    result = writer.capture(path, body, http_status=status)
+                    if selector is not None:
+                        selectors = selector(path, target.query, self.headers.get_content_type(), payload)
+                        result = writer.capture(path, body, http_status=status, selectors=selectors)
+                    else:
+                        result = writer.capture(path, body, http_status=status)
                 elif path in BACKGROUND_ROUTES:
                     result = 'background forwarded; not archived'
             except Exception as error:
@@ -204,7 +212,10 @@ def make_handler(writer, upstream=forward, notify=console_notify):
                 notify('decode_error', '采集解析未通过，官服回包仍正常交给游戏。',
                        route=path, error=type(error).__name__,
                        **shape(response, {key.lower(): value for key, value in headers}, error))
-            notify('response', f'官服 HTTP {status} · {result}', route=path, status=status,
+            description = f'官服 HTTP {status} · {result}'
+            if status >= 400:
+                description += ' · 官服实际返回错误状态，请检查登录会话或官服状态。'
+            notify('response', description, route=path, status=status,
                    response_bytes=len(response), result=result)
             self.send_response_only(status)
             for name, value in headers:
@@ -236,7 +247,8 @@ class Listener(http.server.ThreadingHTTPServer):
                 raise OSError('unverified game socket')
             return self.context.wrap_socket(connection, server_side=True), addr
         except (OSError, ssl.SSLError) as error:
-            self.notify('tls_error', '本机 TLS 连接未完成。', error=type(error).__name__)
+            self.notify('tls_error', '游戏到本机采集通道的 TLS 连接未完成。请核对模拟器 root、'
+                        '临时采集配置及游戏是否仍在运行。', error=type(error).__name__)
             connection.close()
             raise OSError('connection refused') from None
 
@@ -275,7 +287,8 @@ def socket_verified(device, destinations):
     return False
 
 
-def run_capture(device, directory, duration, stop_event, notify=console_notify):
+def run_capture(device, directory, duration, stop_event, notify=console_notify, writer_factory=archive.Archive,
+                read_routes=READ_ROUTES, selector=None):
     """Normal official client capture on the explicitly selected emulator."""
     require(60 <= duration <= 1200, '采集时限须介于 1 至 20 分钟')
     preflight = device.preflight()
@@ -301,7 +314,7 @@ def run_capture(device, directory, duration, stop_event, notify=console_notify):
     require(not any(line.startswith(str(PREF) + ':') for line in device.root('ip rule').splitlines()),
             '发现已有同号策略路由，请先恢复网络')
     require(not device.root(f'ip route show table {TABLE} || true'), '采集路由表已被占用')
-    writer = archive.Archive(directory)
+    writer = writer_factory(directory)
     writer.report()
     require(not stop_event.is_set(), '采集已取消')
     token = secrets.token_hex(16)
@@ -342,7 +355,7 @@ def run_capture(device, directory, duration, stop_event, notify=console_notify):
                             + f' if grep -F "/local/tmp/hesi-official23-ca-{subject_hash} {SYSTEM} " '
                             f'/proc/self/mountinfo >/dev/null; then umount {SYSTEM}; fi\n'
                             f' rm -r {overlay}\n rm -f {staged} {ARM} {WATCH}\nfi\n', encoding='ascii')
-        listener = Listener(('127.0.0.1', PORT), make_handler(writer, notify=notify), context,
+        listener = Listener(('127.0.0.1', PORT), make_handler(writer, notify=notify, read_routes=read_routes, selector=selector), context,
                             lambda: socket_verified(device, destinations), notify)
         thread = threading.Thread(target=listener.serve_forever, daemon=True)
         thread.start()

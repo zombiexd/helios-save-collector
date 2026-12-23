@@ -90,7 +90,7 @@ def account_id(body):
     return candidates[0] if candidates else None
 
 
-def response_fields(path, body):
+def response_fields(path, body, safe_top=SAFE_TOP):
     """Return only known state-model fields, preserving null vs absent."""
     if not isinstance(body, dict):
         raise ValueError('not a response map')
@@ -98,7 +98,7 @@ def response_fields(path, body):
     safe = {}
     if isinstance(update, dict):
         safe['updated_user_datas'] = {key: value for key, value in update.items() if key in UPDATE_FIELDS}
-    for key in SAFE_TOP.get(path, ()):
+    for key in safe_top.get(path, ()):
         if key in body:
             safe[key] = body[key]
     removed = Counter()
@@ -122,9 +122,10 @@ def response_fields(path, body):
 
 class Archive:
     """Single account per newly-created private capture directory."""
-    def __init__(self, directory):
+    def __init__(self, directory, safe_top=SAFE_TOP):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=False)
+        self.safe_top = safe_top
         self.key = secrets.token_bytes(32)
         self.identity = None
         self.lock = threading.Lock()
@@ -146,7 +147,7 @@ class Archive:
         temporary.replace(self.directory / 'coverage.json')
         return report
 
-    def capture(self, path, body, *, http_status=200):
+    def capture(self, path, body, *, http_status=200, selectors=None):
         if path not in ROUTES or http_status != 200 or not isinstance(body, dict):
             return 'ignored'
         if type(body.get('app_status')) is not int or body.get('app_status') != 0:
@@ -165,7 +166,7 @@ class Archive:
                     self.identity = fingerprint
             if self.identity is None:
                 return 'awaiting successful login'
-            safe, removed, unknown = response_fields(path, body)
+            safe, removed, unknown = response_fields(path, body, self.safe_top)
             if not safe:
                 return 'no allowlisted data'
             number = self.number + 1
@@ -185,6 +186,8 @@ class Archive:
                     'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload),
                     'fields': stats, 'root_fields': sorted(safe), 'omissions': dict(removed),
                     'unknown_update_fields': unknown}
+            if selectors:
+                meta['selectors'] = selectors
             temp_payload = stem.with_suffix('.mpack.tmp')
             temp_meta = stem.with_suffix('.json.tmp')
             temp_payload.write_bytes(payload)
