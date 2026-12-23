@@ -177,11 +177,14 @@ def normalize_instances(data):
         name = row.get('name')
         require(isinstance(name, str) and name.strip(), f'MuMu 实例 {index} 缺少有效名称。')
         version = row.get('android_version')
-        require(isinstance(version, (int, float, str)) and not isinstance(version, bool),
-                f'MuMu 实例 {index} 缺少 Android 版本。请选择支持 Android 12 的多开器。')
+        require(version is None or (isinstance(version, (int, float, str)) and not isinstance(version, bool)),
+                f'MuMu 实例 {index} 的 Android 版本格式异常。请重新扫描实例。')
+        # Older MuMu12 managers omit this field even for a running Android 12 instance.
+        # Read the actual release over ADB once the selected device is connected.
+        version = str(version).strip() if version is not None else None
         port = row.get('adb_port')
         pid = row.get('pid')
-        normalized.append({**row, 'index': index, 'name': name, 'android_version': str(version),
+        normalized.append({**row, 'index': index, 'name': name, 'android_version': version or None,
                            'is_process_started': flag(row.get('is_process_started'), 'is_process_started'),
                            'is_android_started': flag(row.get('is_android_started'), 'is_android_started'),
                            'adb_port': number(port, 'adb_port', 1, 65535) if port not in (None, '', 0, '0') else None,
@@ -241,8 +244,12 @@ class MuMu:
                 if expected.get(key) is not None:
                     require(info.get(key) == expected[key],
                             f'实例 {index} 的 {key} 已变化，请重新扫描并确认目标。')
-        require(re.fullmatch(r'12(?:\.0+)*', info.get('android_version', '')),
-                '当前工具仅验证 MuMu Android 12，请选择相应实例。')
+        version = info.get('android_version')
+        if version is None:
+            notify('device', '旧版 MuMu 管理器未提供 Android 版本，将在 ADB 连接后读取并核对实际系统版本。')
+        else:
+            require(re.fullmatch(r'12(?:\.0+)*', version),
+                    '当前工具仅验证 MuMu Android 12，请选择相应实例。')
         if not info.get('is_process_started'):
             notify('device', f'正在启动选中的 MuMu 实例 {index}（{name}）。')
             command(self.manager, 'control', '-v', str(index), 'launch', timeout=30)
@@ -266,8 +273,11 @@ class MuMu:
                     ready = False
                 if ready:
                     device.check()
-                    require(re.fullmatch(r'12(?:\.0+)*', device.shell('getprop ro.build.version.release')),
-                            'ADB 实际连接的 Android 版本与要求不符。请核对实例。')
+                    actual_version = device.shell('getprop ro.build.version.release')
+                    display_version = actual_version if re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', actual_version) else '未知'
+                    require(re.fullmatch(r'12(?:\.0+)*', actual_version),
+                            f'ADB 已连接，但实际 Android 版本为 {display_version}。当前采集仅支持 Android 12。')
+                    notify('device', f'ADB 设备身份及启动状态核对通过，实际 Android {display_version}。')
                     return device
             time.sleep(2)
         raise DeviceError('选中的模拟器未完成开机，或采集已经取消')

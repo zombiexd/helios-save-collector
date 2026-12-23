@@ -31,6 +31,38 @@ class ManagerOutputTests(unittest.TestCase):
         row = {key: value for key, value in self.instance.items() if key != 'index'}
         self.assertEqual(normalize_instances({'1': row}), [self.instance])
 
+    def test_legacy_manager_without_android_version(self):
+        # Older MuMu12 info -v all returns a single record without the field.
+        row = {key: value for key, value in self.instance.items() if key != 'android_version'}
+        row.update(index='0', adb_port=16384)
+        self.assertEqual(normalize_instances(row), [{**row, 'android_version': None}])
+        for missing in (None, ''):
+            self.assertIsNone(normalize_instances({**row, 'android_version': missing})[0]['android_version'])
+
+    def test_legacy_manager_verifies_android_over_adb(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = root / 'MuMuManager.exe'
+            manager.touch()
+            (root / 'adb.exe').touch()
+            mumu = MuMu(manager)
+            row = {**self.instance, 'index': '0', 'adb_port': 16384, 'android_version': None}
+            for version in ('12', '11'):
+                with self.subTest(version=version), patch.object(mumu, 'info', return_value=row), \
+                        patch.object(mumu, 'verify_process', return_value=None), \
+                        patch('save_tool_device.command') as command, \
+                        patch('save_tool_device.Device') as device:
+                    device.return_value.shell.side_effect = ['1', version]
+                    if version == '12':
+                        result = mumu.open_device('0', 'Example', lambda *_: None, lambda: False, expected=row)
+                        self.assertIs(result, device.return_value)
+                    else:
+                        with self.assertRaisesRegex(DeviceError, 'ADB 已连接.*11'):
+                            mumu.open_device('0', 'Example', lambda *_: None, lambda: False, expected=row)
+                    command.assert_called_once_with(mumu.adb, 'connect', '127.0.0.1:16384', timeout=12)
+                    device.return_value.check.assert_called_once()
+                    device.return_value.shell.assert_called_with('getprop ro.build.version.release')
+
     def test_invalid_shape_reports_actionable_error(self):
         cases = [({'error_code': -1, 'error_msg': 'opaque'}, '错误码'),
                  ({'error_code': 0, 'error_msg': ''}, '未识别的 JSON'),

@@ -16,7 +16,7 @@ from save_tool_device import MuMu, DeviceError, find_manager
 from save_tool_export import export_archive, verify_zip
 
 
-VERSION = '1.0.1'
+VERSION = '1.0.2'
 PAGES = (
     ('登录 / 大厅', ('user', 'user_cards', 'user_profile'), '进入标题后点击开始'),
     ('卡牌收藏', ('user_card_collections', 'user_memoria_collections'), '菜单 → 卡牌收藏'),
@@ -33,7 +33,7 @@ ROOT_EQUIVALENT = {'user': 'user', 'user_room_items': 'user_room_items',
 INSTRUCTIONS = (
     '① 在 MuMu Android 12 安装原版 8.3.1 ARM64 游戏并启用模拟器 root。'
     '提前正常登录自己的 Google 账号，确认可进入原有存档。\n'
-    '② 扫描或浏览选择 MuMu 主程序/管理器，核对实例编号、名称、PID 和 ADB 端口。'
+    '② 扫描或浏览选择 MuMu 主程序/管理器，核对实例编号、名称、PID 和 ADB 端口，可先点击「测试连接」。'
     '选择保存目录并勾选授权。工具会启动实例、重启游戏及临时配置采集通道。\n'
     '③ 游戏显示标题后正常进入大厅，再按下方顺序浏览页面。变更设置界面选择取消，避免领取奖励、'
     '执行抽卡或数据联携。\n'
@@ -77,7 +77,7 @@ class App:
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.events = queue.Queue()
         self.worker = None
-        self.scan_worker = None
+        self.device_worker = None
         self.scanned_manager = None
         self.scanned_cli = None
         self.stop = None
@@ -156,7 +156,9 @@ class App:
                                        font=('Microsoft YaHei UI', 10), bg='white', activebackground='white', anchor='w')
         self.checkbox.grid(row=4, column=0, columnspan=4, sticky='w', pady=(7, 0))
         self.start_button = ttk.Button(config, style='Primary.TButton', text='开始采集', command=self.start)
-        self.start_button.grid(row=5, column=0, columnspan=2, sticky='w', pady=(7, 0))
+        self.start_button.grid(row=5, column=0, sticky='w', pady=(7, 0))
+        self.test_button = ttk.Button(config, text='测试连接', command=self.test_connection)
+        self.test_button.grid(row=5, column=1, sticky='w', padx=(12, 0), pady=(7, 0))
         self.stop_button = ttk.Button(config, text='结束并导出', command=self.finish, state='disabled')
         self.stop_button.grid(row=5, column=2, columnspan=2, sticky='e', pady=(7, 0))
 
@@ -239,7 +241,7 @@ class App:
         self.root.clipboard_append(self.log.get('1.0', 'end-1c'))
 
     def scan(self):
-        if self.worker or self.scan_worker:
+        if self.worker or self.device_worker:
             return
         selected = self.manager.get()
         self.manager_changed()
@@ -247,8 +249,8 @@ class App:
         self.log_line('device', f'正在扫描所选安装位置：{selected or "未选择"}')
         self.set_running(True)
         self.stop_button.configure(state='disabled')
-        self.scan_worker = threading.Thread(target=self.scan_instances, args=(selected,), daemon=True)
-        self.scan_worker.start()
+        self.device_worker = threading.Thread(target=self.scan_instances, args=(selected,), daemon=True)
+        self.device_worker.start()
 
     def scan_instances(self, selected):
         try:
@@ -260,7 +262,7 @@ class App:
 
     def display_scan(self, data):
         selected, mumu, instances, error = data
-        self.scan_worker = None
+        self.device_worker = None
         self.set_running(False)
         if error:
             self.status.set('扫描失败，请查看运行诊断')
@@ -277,23 +279,26 @@ class App:
         for item in instances:
             state = ('运行中' if item['is_android_started'] else
                      '启动中' if item['is_process_started'] else '已关闭')
-            label = (f"{item['index']}  {item['name']}  · Android {item['android_version']}  · {state}"
+            version = item['android_version'] or '待连接确认'
+            label = (f"{item['index']}  {item['name']}  · Android {version}  · {state}"
                      f" · PID {item['pid'] or '—'} · ADB {item['adb_port'] or '—'}")
             labels.append(label)
             self.log_line('device', label)
+            if item['android_version'] is None:
+                self.log_line('device', f'实例 {item["index"]} 的旧版管理器未报告 Android 版本，可点击测试连接确认。')
         self.combo['values'] = labels
         self.status.set(f'已发现 {len(instances)} 个实例，请核对编号和账号后选择')
 
     def set_running(self, running):
         for control in (self.manager_entry, self.output_entry, self.browse_button, self.scan_button,
-                        self.folder_button, self.checkbox, self.start_button):
+                        self.folder_button, self.checkbox, self.start_button, self.test_button):
             control.configure(state='disabled' if running else 'normal')
         self.combo.configure(state='disabled' if running else 'readonly')
         self.duration_box.configure(state='disabled' if running else 'readonly')
         self.stop_button.configure(state='normal' if running else 'disabled')
 
     def start(self):
-        if self.worker or self.scan_worker:
+        if self.worker or self.device_worker:
             return
         if self.scanned_manager != self.manager.get():
             messagebox.showinfo('重新扫描', 'MuMu 路径已改变，请重新扫描并选择实例。')
@@ -326,6 +331,37 @@ class App:
         self.worker = threading.Thread(target=self.acquire,
                                        args=(manager, selection, session, output, duration), daemon=False)
         self.worker.start()
+
+    def test_connection(self):
+        if self.worker or self.device_worker:
+            return
+        if self.scanned_manager != self.manager.get():
+            messagebox.showinfo('重新扫描', '请先扫描当前 MuMu 安装并选择目标实例。')
+            return
+        index = self.combo.current()
+        if not 0 <= index < len(self.instances):
+            messagebox.showinfo('选择实例', '请先选择要测试连接的实例。')
+            return
+        selection = self.instances[index].copy()
+        self.status.set('正在测试 ADB 连接')
+        self.log_line('device', f'开始测试实例 {selection["index"]}（{selection["name"]}）的设备连接。')
+        self.set_running(True)
+        self.stop_button.configure(state='disabled')
+        self.device_worker = threading.Thread(target=self.check_connection,
+                                              args=(self.scanned_cli, selection), daemon=True)
+        self.device_worker.start()
+
+    def check_connection(self, manager, selection):
+        def notify(kind, message):
+            self.events.put(('log', {'kind': kind, 'message': message}))
+
+        try:
+            target = MuMu(manager).open_device(selection['index'], selection['name'], notify,
+                                              lambda: False, expected=selection)
+            message = f'连接成功 · 实例 {target.index} · ADB {target.serial}。设备已就绪，可按说明开始采集。'
+            self.events.put(('connection_done', (True, message)))
+        except Exception as error:
+            self.events.put(('connection_done', (False, describe_error(error, '连接测试'))))
 
     def acquire(self, manager, selection, session, output, duration):
         result = None
@@ -426,6 +462,14 @@ class App:
                     self.status.set(message)
             elif kind == 'scan_done':
                 self.display_scan(data)
+            elif kind == 'connection_done':
+                success, message = data
+                self.device_worker = None
+                self.set_running(False)
+                self.status.set('连接成功，设备已就绪' if success else '连接失败，请查看运行诊断')
+                self.log_line('device' if success else 'device_error', message)
+                # A stopped instance may have gained a PID/ADB port while opening.
+                # Let the next start recheck the original selection against the device.
             elif kind == 'done':
                 self.worker = None
                 self.stop = None
