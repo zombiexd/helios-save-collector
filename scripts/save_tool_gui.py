@@ -16,7 +16,7 @@ from save_tool_device import MuMu, DeviceError, find_manager
 from save_tool_export import export_archive, verify_zip
 
 
-VERSION = '1.0.2'
+VERSION = '1.0.3'
 PAGES = (
     ('登录 / 大厅', ('user', 'user_cards', 'user_profile'), '进入标题后点击开始'),
     ('卡牌收藏', ('user_card_collections', 'user_memoria_collections'), '菜单 → 卡牌收藏'),
@@ -32,7 +32,7 @@ ROOT_EQUIVALENT = {'user': 'user', 'user_room_items': 'user_room_items',
                    'presents': 'user_presents', 'user_gacha': 'user_gachas'}
 INSTRUCTIONS = (
     '① 在 MuMu Android 12 安装原版 8.3.1 ARM64 游戏并启用模拟器 root。'
-    '提前正常登录自己的 Google 账号，确认可进入原有存档。\n'
+    '提前进入自己的游戏存档，确认能到达大厅。采集器无需登录 Google。\n'
     '② 扫描或浏览选择 MuMu 主程序/管理器，核对实例编号、名称、PID 和 ADB 端口，可先点击「测试连接」。'
     '选择保存目录并勾选授权。工具会启动实例、重启游戏及临时配置采集通道。\n'
     '③ 游戏显示标题后正常进入大厅，再按下方顺序浏览页面。变更设置界面选择取消，避免领取奖励、'

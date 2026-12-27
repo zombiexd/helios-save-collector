@@ -11,10 +11,8 @@ import time
 
 GAME = 'jp.co.happyelements.helios'
 SYSTEM = '/system/etc/security/cacerts'
-APK_HASHES = {
-    'base.apk': '2a61b9b567059439aa3b30b76549702ca9a5b327878a86e451f4b373aaf20708',
-    'split_config.arm64_v8a.apk': '16a1c8892f62ab5ff4b4a58b8c8ce3342226973e66b06ba47fd7628b18e15b66',
-}
+BASE_SHA256 = '2a61b9b567059439aa3b30b76549702ca9a5b327878a86e451f4b373aaf20708'
+ARM64_SPLIT = 'split_config.arm64_v8a.apk'
 
 
 class DeviceError(RuntimeError):
@@ -339,9 +337,13 @@ class Device:
             result = self.shell('sha256sum ' + path).split()
             require(result and re.fullmatch(r'[0-9a-f]{64}', result[0]),
                     '无法读取 APK 文件摘要。请检查原版游戏安装和模拟器文件访问权限。')
-            digest = result[0]
-            hashes[Path(path).name] = digest
-        require(hashes == APK_HASHES, '需要已验证的原签名 8.3.1 ARM64 分包，当前版本或文件不匹配')
+            name = Path(path).name
+            require(name not in hashes, '检测到重复的 APK 文件名')
+            hashes[name] = result[0]
+        require(set(hashes) == {'base.apk', ARM64_SPLIT},
+                '需要 base.apk 和 split_config.arm64_v8a.apk 两个安装文件')
+        require(hashes['base.apk'] == BASE_SHA256, 'base.apk 与已验证的原版 8.3.1 (180) 不匹配')
+        # Keep the installed split digest for the end-of-session comparison.
         return hashes
 
     def preflight(self):
@@ -351,7 +353,6 @@ class Device:
         users = re.findall(r'UserInfo\{(\d+):', self.shell('pm list users'))
         require(users == ['0'], '当前仅支持单一 Android 主用户')
         count = self.account_count()
-        require(count >= 1, '请先在选中的模拟器中正常登录 Google 账号并确认已有官服存档')
         match = re.fullmatch(r'package:' + re.escape(GAME) + r' uid:(\d+)',
                              self.shell(f'pm list packages -U --user 0 {GAME}'))
         require(match, '游戏未安装在 Android 主用户中')

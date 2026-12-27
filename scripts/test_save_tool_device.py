@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from save_tool_device import DeviceError, MuMu, binaries, normalize_instances
+from save_tool_device import ARM64_SPLIT, BASE_SHA256, GAME, Device, DeviceError, MuMu, binaries, normalize_instances
 
 
 class ManagerOutputTests(unittest.TestCase):
@@ -101,6 +101,57 @@ class ManagerOutputTests(unittest.TestCase):
             with patch.object(mumu, 'info', return_value={**self.instance, 'pid': 43}):
                 with self.assertRaisesRegex(DeviceError, 'pid.*已变化'):
                     mumu.open_device('1', 'Example', lambda *_: None, lambda: False, expected=self.instance)
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.device = object.__new__(Device)
+        self.device.boot = 'test'
+        self.device.check = lambda: None
+        self.device.root = lambda cmd: 'uid=0(root)'
+        self.device.shell = self.shell
+        self.count = 0
+        self.files = {'base.apk': BASE_SHA256, ARM64_SPLIT: 'a' * 64}
+
+    def shell(self, cmd):
+        if cmd.startswith('dumpsys account'):
+            return f'User UserInfo{{0:Owner:13}}\n  Accounts: {self.count}'
+        if cmd.startswith('sha256sum '):
+            return self.files[Path(cmd).name]
+        return {
+            'am get-current-user': '0',
+            'pm list users': 'UserInfo{0:Owner:13}',
+            'pm list packages -U --user 0 ' + GAME: 'package:' + GAME + ' uid:10001',
+            'pm path ' + GAME: '\n'.join('package:/data/app/game/' + f for f in self.files)
+        }[cmd]
+
+    def test_zero_and_existing_accounts(self):
+        for self.count in (0, 1, 3):
+            self.assertEqual(self.device.preflight()['account_count'], self.count)
+
+    def test_split_is_session_specific(self):
+        before = self.device.preflight()['apk_hashes']
+        self.assertEqual(before, self.files)
+        self.files[ARM64_SPLIT] = 'b' * 64
+        self.assertNotEqual(before, self.device.verify_apk())
+
+    def test_wrong_base(self):
+        self.files['base.apk'] = 'c' * 64
+        with self.assertRaises(DeviceError):
+            self.device.preflight()
+
+    def test_missing_or_extra_split(self):
+        del self.files[ARM64_SPLIT]
+        with self.assertRaises(DeviceError):
+            self.device.preflight()
+        self.files.update({ARM64_SPLIT: 'd' * 64, 'extra.apk': 'e' * 64})
+        with self.assertRaises(DeviceError):
+            self.device.preflight()
+
+    def test_bad_split_digest(self):
+        self.files[ARM64_SPLIT] = 'invalid'
+        with self.assertRaises(DeviceError):
+            self.device.preflight()
 
 
 if __name__ == '__main__':
